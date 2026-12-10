@@ -1,6 +1,7 @@
 import 'jsr:@supabase/functions-js/edge-runtime.d.ts'
 import { decodeProviderImage } from '../_shared/provider-image.js'
 import { resolveImageLabel, resolveImageModel } from '../_shared/image-model.js'
+import { nextGeminiAttempt } from '../_shared/image-retry.js'
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -13,7 +14,8 @@ const ASSET_MAX_BYTES = 40 * 1024 * 1024
 const ASSET_TOKEN_TTL_MS = 24 * 60 * 60 * 1000
 const MANAGED_IMAGE_MAX_ATTEMPTS = 2
 const MANAGED_TASK_READ_MAX_ATTEMPTS = 3
-const MANAGED_TASK_TIMEOUT_MS = 135_000
+const MANAGED_TASK_TIMEOUT_MS = 420_000
+const MANAGED_TASK_WORKER_TIMEOUT_MS = 135_000
 const MANAGED_TASK_SETTLE_BUFFER_MS = 5_000
 const REMOTE_IMAGE_DOWNLOAD_TIMEOUT_MS = 60_000
 const REMOTE_IMAGE_MAX_REDIRECTS = 3
@@ -88,10 +90,12 @@ type RecentImageSuccess = {
 
 class HttpError extends Error {
   status: number
+  retryable: boolean
 
-  constructor(message: string, status: number) {
+  constructor(message: string, status: number, retryable = false) {
     super(message)
     this.status = status
+    this.retryable = retryable
   }
 }
 
@@ -265,6 +269,18 @@ async function updateManagedImageTask(taskId: string, values: Record<string, unk
   const updated = updatedRows.length > 0
   if (!updated) console.warn(JSON.stringify({ event: 'image_task_update_skipped', taskId, reason: 'not_processing' }))
   return updated
+}
+
+async function claimManagedGeminiRetry(taskId: string, userId: string, attempt: number) {
+  const query = `?id=eq.${encodeURIComponent(taskId)}&user_id=eq.${encodeURIComponent(userId)}&status=eq.processing&error_message=is.null&select=id`
+  const response = await fetch(imageTaskRestUrl(query), {
+    method: 'PATCH',
+    headers: { ...adminRestHeaders(true), Prefer: 'return=representation' },
+    body: JSON.stringify({ error_message: `__archflow_retry_${attempt}__`, updated_at: new Date().toISOString() }),
+  })
+  if (!response.ok) throw new HttpError(`无法登记生图重试（${response.status}）。`, 502)
+  const rows = await response.json().catch(() => []) as Array<{ id?: string }>
+  return rows.length > 0
 }
 
 function readableLabel(value: string, fallback: string) {
@@ -941,19 +957,13 @@ async function requestGeminiImage(
   })
   const payload = await readProviderPayload(response)
   if (!response.ok) {
-    throw new HttpError(`Gemini 生图 API ${response.status}: ${providerErrorDetail(payload)}`, response.status === 429 ? 429 : response.status >= 500 ? 502 : 400)
+    const detail = providerErrorDetail(payload)
+    const retryable = response.status === 429
+      || response.status >= 500
+      || /service timeout|try again later|temporar(?:y|ily)|unavailable|overloaded|rate.?limit/i.test(detail)
+    throw new HttpError(`Gemini 生图 API ${response.status}: ${detail}`, response.status === 429 ? 429 : response.status >= 500 ? 502 : 400, retryable)
   }
   return { response, payload }
-}
-
-function retryableGeminiError(error: unknown) {
-  if (error instanceof HttpError && (error.status === 429 || error.status >= 500)) return true
-  const message = error instanceof Error ? error.message : String(error || '')
-  return /service timeout|try again later|temporar(?:y|ily)|unavailable|overloaded|rate.?limit/i.test(message)
-}
-
-function managedImageRetryDelay(attempt: number) {
-  return Math.min(10_000, attempt * attempt * 2_000)
 }
 
 function boundedTaskTimeout(deadline: number, maximumMs: number) {
@@ -1126,47 +1136,176 @@ async function runManagedGeminiTask(
   attachment: Attachment,
   aspectRatio: string,
   imageSize: string,
-  taskDeadline = Date.now() + MANAGED_TASK_TIMEOUT_MS - MANAGED_TASK_SETTLE_BUFFER_MS,
+  taskDeadline = Date.now() + MANAGED_TASK_WORKER_TIMEOUT_MS - MANAGED_TASK_SETTLE_BUFFER_MS,
   initialFailure = '',
+  attempt = 1,
+  authorization = '',
+  previousGeminiFailure = '',
 ) {
   let finalError: unknown
-  for (let attempt = 1; attempt <= MANAGED_IMAGE_MAX_ATTEMPTS; attempt += 1) {
-    try {
-      const { response, payload } = await requestGeminiImage(
-        config,
-        prompt,
-        attachment,
-        aspectRatio,
-        imageSize,
-        boundedTaskTimeout(taskDeadline, 110_000),
-      )
-      if (response.status === 202 || payload.execution_mode === 'async' || imageTaskId(payload)) {
-        throw new Error('上游返回了未完成的异步任务，但当前服务未提供兼容的图片结果。')
+  try {
+    const { response, payload } = await requestGeminiImage(
+      config,
+      prompt,
+      attachment,
+      aspectRatio,
+      imageSize,
+      boundedTaskTimeout(taskDeadline, 110_000),
+    )
+    if (response.status === 202 || payload.execution_mode === 'async' || imageTaskId(payload)) {
+      throw new Error('上游返回了未完成的异步任务，但当前服务未提供兼容的图片结果。')
+    }
+    const imageUrl = geminiImageUrl(payload)
+    if (!imageUrl) throw new Error(`Gemini API 已响应，但没有返回可显示的图片：${providerErrorDetail(payload)}`)
+    const durableImageUrl = await storeManagedImageOutput(taskId, userId, imageUrl, taskDeadline)
+    await updateManagedImageTask(taskId, { status: 'completed', image_url: durableImageUrl, error_message: null })
+    console.info(JSON.stringify({ event: 'managed_image_task_completed', taskId, attempt }))
+    return
+  } catch (error) {
+    finalError = error
+    const message = error instanceof Error ? error.message : 'Gemini 后台生图失败。'
+    const nextAttempt = nextGeminiAttempt(attempt, error, MANAGED_IMAGE_MAX_ATTEMPTS)
+    console.warn(JSON.stringify({ event: 'managed_image_task_attempt_failed', taskId, attempt, willRetry: nextAttempt !== null, message: message.slice(0, 500) }))
+    if (nextAttempt !== null) {
+      try {
+        await dispatchManagedGeminiTask({
+          taskId,
+          userId,
+          slot: config.id,
+          prompt,
+          attachment,
+          aspectRatio,
+          imageSize,
+          initialFailure,
+          previousGeminiFailure: message,
+          attempt: nextAttempt,
+        }, authorization)
+        console.info(JSON.stringify({ event: 'managed_image_retry_dispatched', taskId, attempt: nextAttempt }))
+        return
+      } catch (dispatchError) {
+        console.error(JSON.stringify({
+          event: 'managed_image_retry_dispatch_failed',
+          taskId,
+          attempt: nextAttempt,
+          reason: dispatchError instanceof HttpError ? 'rejected' : 'outcome_unknown',
+        }))
+        if (!(dispatchError instanceof HttpError)) return
+        finalError = new Error(`${message}（平台未能确认已启动安全重试）`)
       }
-      const imageUrl = geminiImageUrl(payload)
-      if (!imageUrl) throw new Error(`Gemini API 已响应，但没有返回可显示的图片：${providerErrorDetail(payload)}`)
-      const durableImageUrl = await storeManagedImageOutput(taskId, userId, imageUrl, taskDeadline)
-      await updateManagedImageTask(taskId, { status: 'completed', image_url: durableImageUrl, error_message: null })
-      console.info(JSON.stringify({ event: 'managed_image_task_completed', taskId, attempt }))
-      return
-    } catch (error) {
-      finalError = error
-      const message = error instanceof Error ? error.message : 'Gemini 后台生图失败。'
-      const retryDelay = managedImageRetryDelay(attempt)
-      const willRetry = attempt < MANAGED_IMAGE_MAX_ATTEMPTS
-        && retryableGeminiError(error)
-        && Date.now() + retryDelay + 1_000 < taskDeadline
-      console.warn(JSON.stringify({ event: 'managed_image_task_attempt_failed', taskId, attempt, willRetry, message: message.slice(0, 500) }))
-      if (!willRetry) break
-      await new Promise((resolve) => setTimeout(resolve, retryDelay))
     }
   }
   const secondFailure = finalError instanceof Error ? finalError.message : 'Gemini 后台生图失败。'
-  const message = initialFailure
-    ? `主选生图通道失败（${initialFailure.slice(0, 300)}）；故障转移生图大模型2失败（${secondFailure}）`
-    : secondFailure
+  const message = [
+    initialFailure ? `主选生图通道失败（${initialFailure.slice(0, 300)}）` : '',
+    previousGeminiFailure ? `Gemini 上一次调用失败（${previousGeminiFailure.slice(0, 300)}）` : '',
+    `Gemini 当前调用失败（${secondFailure}）`,
+  ].filter(Boolean).join('；')
   await updateManagedImageTask(taskId, { status: 'failed', error_message: message.slice(0, 1000), image_url: null })
   console.error(JSON.stringify({ event: 'managed_image_task_failed', taskId, message: message.slice(0, 500) }))
+}
+
+function managedGeminiRetrySignaturePayload(payload: Record<string, unknown>) {
+  const attachment = payload.attachment as Attachment | undefined
+  return JSON.stringify([
+    payload.action,
+    payload.taskId,
+    payload.userId,
+    payload.slot,
+    payload.attempt,
+    payload.prompt,
+    attachment?.name || '',
+    attachment?.mimeType || '',
+    attachment?.data || '',
+    payload.aspectRatio,
+    payload.imageSize,
+    payload.initialFailure,
+    payload.previousGeminiFailure,
+  ])
+}
+
+async function dispatchManagedGeminiTask(payload: Record<string, unknown>, authorization: string) {
+  const supabaseUrl = env('SUPABASE_URL').replace(/\/$/, '')
+  const anonKey = env('SUPABASE_ANON_KEY')
+  if (!supabaseUrl || !anonKey || !authorization.startsWith('Bearer ')) {
+    throw new HttpError('生图任务缺少安全续跑凭据。', 500)
+  }
+  const retryPayload = { action: 'run-managed-gemini-task', ...payload }
+  const signature = await hmacSignature(serviceRoleKey(), managedGeminiRetrySignaturePayload(retryPayload))
+  let response: Response
+  try {
+    response = await fetch(`${supabaseUrl}/functions/v1/generate`, {
+      method: 'POST',
+      headers: {
+        apikey: anonKey,
+        Authorization: authorization,
+        'Content-Type': 'application/json',
+        'x-archflow-managed-retry': signature,
+      },
+      body: JSON.stringify(retryPayload),
+      signal: AbortSignal.timeout(20_000),
+    })
+  } catch (error) {
+    // A timeout here is ambiguous: the second worker may already be running.
+    throw error
+  }
+  if (!response.ok) throw new HttpError(`生图重试任务启动失败（${response.status}）。`, 502)
+  const result = await response.json().catch(() => ({})) as Record<string, unknown>
+  if (result.accepted !== true) throw new Error('生图重试任务启动结果无法确认。')
+}
+
+async function acceptManagedGeminiTask(payload: Record<string, unknown>, user: { id: string }, req: Request) {
+  const signature = req.headers.get('x-archflow-managed-retry') || ''
+  const expectedSignature = await hmacSignature(serviceRoleKey(), managedGeminiRetrySignaturePayload(payload))
+  if (!safeTokenEqual(signature, expectedSignature)) throw new HttpError('生图续跑凭据无效。', 403)
+
+  const taskId = String(payload.taskId || '')
+  const slot = normalizeImageSlot(payload.slot)
+  const attempt = Number(payload.attempt)
+  if (!/^imgtask_[a-zA-Z0-9-]+$/.test(taskId)
+    || payload.userId !== user.id
+    || !Number.isInteger(attempt)
+    || attempt < 1
+    || attempt > MANAGED_IMAGE_MAX_ATTEMPTS
+    || !String(payload.prompt || '')
+    || !(payload.attachment as Attachment | undefined)?.data) {
+    throw new HttpError('生图续跑参数无效。', 400)
+  }
+
+  const task = await managedImageTask(taskId, user.id)
+  if (!task || task.status !== 'processing' || task.image_slot !== slot) {
+    throw new HttpError('生图任务不再等待重试。', 409)
+  }
+  const createdAt = new Date(task.created_at).getTime()
+  if (!Number.isFinite(createdAt) || Date.now() - createdAt > MANAGED_TASK_TIMEOUT_MS) {
+    await updateManagedImageTask(taskId, {
+      status: 'failed',
+      error_message: '后台生图任务超过 420 秒仍未完成。',
+      image_url: null,
+    })
+    throw new HttpError('后台生图任务超过 420 秒仍未完成。', 504)
+  }
+
+  const config = await refreshImage2Model(imageConfig(slot))
+  if (!isReady(config)) throw new HttpError(`${config.label} 尚未完成服务端配置。`, 500)
+  if (!await claimManagedGeminiRetry(taskId, user.id, attempt)) {
+    throw new HttpError('生图重试已由其他任务接管。', 409)
+  }
+  const attachment = payload.attachment as Attachment
+  EdgeRuntime.waitUntil(runManagedGeminiTask(
+    taskId,
+    user.id,
+    config,
+    String(payload.prompt),
+    attachment,
+    String(payload.aspectRatio || ''),
+    String(payload.imageSize || ''),
+    Date.now() + MANAGED_TASK_WORKER_TIMEOUT_MS - MANAGED_TASK_SETTLE_BUFFER_MS,
+    String(payload.initialFailure || '').slice(0, 500),
+    attempt,
+    req.headers.get('Authorization') || '',
+    String(payload.previousGeminiFailure || '').slice(0, 500),
+  ))
+  return { accepted: true }
 }
 
 async function runManagedOpenAIImageTask(
@@ -1178,8 +1317,9 @@ async function runManagedOpenAIImageTask(
   aspectRatio: string,
   imageSize: string,
   allowFailover: boolean,
+  authorization: string,
 ) {
-  const taskDeadline = Date.now() + MANAGED_TASK_TIMEOUT_MS - MANAGED_TASK_SETTLE_BUFFER_MS
+  const taskDeadline = Date.now() + MANAGED_TASK_WORKER_TIMEOUT_MS - MANAGED_TASK_SETTLE_BUFFER_MS
   let providerCompleted = false
   try {
     const form = new FormData()
@@ -1237,11 +1377,30 @@ async function runManagedOpenAIImageTask(
         console.error(JSON.stringify({ event: 'image_provider_failover_state_failed', taskId }))
         return
       }
-      await runManagedGeminiTask(
-        taskId, userId, fallbackConfig, prompt, attachment, aspectRatio,
-        geminiImageSizeForRequest(imageSize, fallbackConfig), taskDeadline, message,
-      )
-      return
+      try {
+        await dispatchManagedGeminiTask({
+          taskId,
+          userId,
+          slot: 'image2',
+          prompt,
+          attachment,
+          aspectRatio,
+          imageSize: geminiImageSizeForRequest(imageSize, fallbackConfig),
+          initialFailure: message.slice(0, 500),
+          previousGeminiFailure: '',
+          attempt: 1,
+        }, authorization)
+        return
+      } catch (dispatchError) {
+        if (!(dispatchError instanceof HttpError)) {
+          console.warn(JSON.stringify({ event: 'image_failover_dispatch_outcome_unknown', taskId }))
+          return
+        }
+        const failure = `${message}；第二路后台任务未能启动。`
+        await updateManagedImageTask(taskId, { status: 'failed', error_message: failure.slice(0, 1000), image_url: null })
+        console.error(JSON.stringify({ event: 'managed_openai_image_task_failed', taskId, message: failure.slice(0, 500) }))
+        return
+      }
     }
     await updateManagedImageTask(taskId, { status: 'failed', error_message: message.slice(0, 1000), image_url: null })
     console.error(JSON.stringify({ event: 'managed_openai_image_task_failed', taskId, message: message.slice(0, 500) }))
@@ -1481,10 +1640,10 @@ async function pollImageTask(body: Record<string, unknown>, user: { id: string }
     if (Number.isFinite(createdAt) && Date.now() - createdAt > MANAGED_TASK_TIMEOUT_MS) {
       await updateManagedImageTask(taskId, {
         status: 'failed',
-        error_message: '后台生图任务超过 135 秒仍未完成。',
+        error_message: '后台生图任务超过 420 秒仍未完成。',
         image_url: null,
       })
-      throw new HttpError('后台生图任务超过 135 秒仍未完成，请重新生成。', 504)
+      throw new HttpError('后台生图任务超过 420 秒仍未完成，请重新生成。', 504)
     }
     return pendingImageTask({ id: taskId, poll_after_ms: 2000 }, config, user.id, slot)
   }
@@ -1511,7 +1670,7 @@ async function pollImageTask(body: Record<string, unknown>, user: { id: string }
   return pendingImageTask(payload, config, user.id, slot)
 }
 
-async function generateImageWithSelectedProvider(body: Record<string, unknown>, user: { id: string }) {
+async function generateImageWithSelectedProvider(body: Record<string, unknown>, user: { id: string }, authorization: string) {
   const feature = body.feature === 'beautify' ? 'beautify' : 'render'
   const slot = normalizeImageSlot(body.imageSlot)
   const config = await refreshImage2Model(imageConfig(slot))
@@ -1533,7 +1692,10 @@ async function generateImageWithSelectedProvider(body: Record<string, unknown>, 
   if (useGemini) {
     if (config.responseMode === 'url') {
       const taskId = await createManagedImageTask(user.id, slot)
-      EdgeRuntime.waitUntil(runManagedGeminiTask(taskId, user.id, config, prompt, attachment, aspectRatio, imageSize))
+      EdgeRuntime.waitUntil(runManagedGeminiTask(
+        taskId, user.id, config, prompt, attachment, aspectRatio, imageSize,
+        undefined, '', 1, authorization,
+      ))
       return pendingImageTask({ id: taskId, poll_after_ms: 2000 }, config, user.id, slot)
     }
     const { response, payload } = await requestGeminiImage(config, prompt, attachment, aspectRatio, imageSize)
@@ -1545,7 +1707,7 @@ async function generateImageWithSelectedProvider(body: Record<string, unknown>, 
   } else {
     const taskId = await createManagedImageTask(user.id, slot)
     EdgeRuntime.waitUntil(runManagedOpenAIImageTask(
-      taskId, user.id, config, prompt, attachment, aspectRatio, imageSize, body.disableFailover !== true,
+      taskId, user.id, config, prompt, attachment, aspectRatio, imageSize, body.disableFailover !== true, authorization,
     ))
     return pendingImageTask({ id: taskId, poll_after_ms: 2000 }, config, user.id, slot)
   }
@@ -1553,9 +1715,9 @@ async function generateImageWithSelectedProvider(body: Record<string, unknown>, 
   return imageResult(body, config, feature, imageUrl, aspectRatio, imageSize, useGemini, user.id, originalImageUrl)
 }
 
-async function generateImage(body: Record<string, unknown>, user: { id: string }) {
+async function generateImage(body: Record<string, unknown>, user: { id: string }, authorization: string) {
   try {
-    return await generateImageWithSelectedProvider(body, user)
+    return await generateImageWithSelectedProvider(body, user, authorization)
   } catch (error) {
     const selectedSlot = normalizeImageSlot(body.imageSlot)
     const fallbackConfig = imageConfig('image2')
@@ -1569,7 +1731,7 @@ async function generateImage(body: Record<string, unknown>, user: { id: string }
         reason: error.message.slice(0, 300),
       }))
       try {
-        return await generateImageWithSelectedProvider({ ...body, imageSlot: 'image2' }, user)
+        return await generateImageWithSelectedProvider({ ...body, imageSlot: 'image2' }, user, authorization)
       } catch (fallbackError) {
         const fallbackMessage = fallbackError instanceof Error ? fallbackError.message : '未知错误'
         throw new HttpError(
@@ -1589,12 +1751,17 @@ Deno.serve(async (req: Request) => {
   try {
     const user = await requireAuthenticatedUser(req)
     const body = await req.json()
+    if (body.action === 'run-managed-gemini-task') {
+      return json(await acceptManagedGeminiTask(body, user, req), 202, req)
+    }
     if (body.action === 'capabilities') return json(await capabilities(), 200, req)
     if (body.action === 'health') return json(await operationalHealth(user), 200, req)
     if (body.action === 'image-task-status') return json(await pollImageTask(body, user), 200, req)
     if (body.action === 'persist-artifact') return json(await persistRemoteArtifact(body, user), 200, req)
     const feature = String(body.feature || '')
-    if (feature === 'render' || feature === 'beautify') return json(await generateImage(body, user), 200, req)
+    if (feature === 'render' || feature === 'beautify') {
+      return json(await generateImage(body, user, req.headers.get('Authorization') || ''), 200, req)
+    }
     return json(await generateStructured(body), 200, req)
   } catch (error) {
     const message = error instanceof Error ? error.message : '生成服务发生未知错误。'
