@@ -305,7 +305,7 @@ function legacyImageDefaults(slotNumber: number) {
     return {
       label: 'Git2 图 Gemini',
       baseUrl: 'https://img.yunfei.best',
-      model: 'gemini-3-pro-image-preview',
+      model: 'gemini-nano-banana-3',
       apiKey: env('git2图gemini'),
       protocol: 'gemini',
       responseMode: 'url',
@@ -403,6 +403,7 @@ async function checkLanguageConnection(config: ReturnType<typeof languageConfig>
 }
 
 function imageConnectionMessage(connection: ImageConnection) {
+  if (connection.reason === 'model_auto_adopted') return '服务商模型已变更，已自动同步唯一可用的生图模型'
   if (connection.status === 'connected') return '模型列表验证通过'
   if (connection.status === 'not_configured') return '配置不完整'
   if (connection.reason === 'model_missing') {
@@ -421,8 +422,68 @@ function imageConnectionMessage(connection: ImageConnection) {
 }
 
 function imageModelSuggestions(modelIds: string[]) {
-  const likelyImageModels = modelIds.filter((model) => /image|imagen|gemini|banana|nano|flux|dall|midjourney|\u56fe/i.test(model))
+  const likelyImageModels = imageModelCandidates(modelIds)
   return (likelyImageModels.length ? likelyImageModels : modelIds).slice(0, 20)
+}
+
+function imageModelCandidates(modelIds: string[]) {
+  return modelIds.filter((model) => /image|imagen|nano.?banana|flux|dall|midjourney|\u56fe/i.test(model))
+}
+
+function imageModelCatalogEndpoint(config: ImageConfig) {
+  const useNativeGeminiListing = config.protocol === 'gemini' || (config.protocol === 'auto' && looksLikeGemini(config.model))
+  return {
+    useNativeGeminiListing,
+    endpoint: useNativeGeminiListing
+      ? `${rootWithoutApiVersion(config.baseUrl)}/v1beta/models`
+      : `${rootWithoutApiVersion(config.baseUrl)}/v1/models`,
+  }
+}
+
+function imageModelIds(payload: Record<string, unknown>, useNativeGeminiListing: boolean) {
+  return useNativeGeminiListing
+    ? Array.isArray(payload.models)
+      ? payload.models.map((item: Record<string, unknown>) => String(item.name || '').replace(/^models\//, '')).filter(Boolean)
+      : []
+    : Array.isArray(payload.data)
+      ? payload.data.map((item: Record<string, unknown>) => String(item.id || '')).filter(Boolean)
+      : []
+}
+
+function autoAdoptImageModel(config: ImageConfig, modelIds: string[]) {
+  if (config.id !== 'image2' || modelIds.includes(config.model)) return false
+  const candidates = imageModelCandidates(modelIds)
+  if (candidates.length !== 1) return false
+  const previousModel = config.model
+  config.model = candidates[0]
+  console.info(JSON.stringify({
+    event: 'image_model_auto_adopted',
+    slot: config.id,
+    previousModel,
+    model: config.model,
+    reason: 'configured_model_missing_single_image_candidate',
+  }))
+  return true
+}
+
+async function refreshImage2Model(config: ImageConfig) {
+  if (config.id !== 'image2' || !isReady(config)) return config
+  try {
+    const { endpoint, useNativeGeminiListing } = imageModelCatalogEndpoint(config)
+    const response = await fetch(endpoint, {
+      signal: AbortSignal.timeout(8000),
+      headers: useNativeGeminiListing
+        ? { Authorization: `Bearer ${config.apiKey}`, 'x-goog-api-key': config.apiKey }
+        : { Authorization: `Bearer ${config.apiKey}` },
+    })
+    if (!response.ok) return config
+    const modelIds = imageModelIds(await response.json(), useNativeGeminiListing)
+    autoAdoptImageModel(config, modelIds)
+  } catch {
+    // Model discovery is best-effort; a transient catalog error must not block a
+    // generation that may still work with the configured model ID.
+  }
+  return config
 }
 
 async function checkImageConnection(config: ImageConfig): Promise<ImageConnection> {
@@ -431,10 +492,7 @@ async function checkImageConnection(config: ImageConfig): Promise<ImageConnectio
     return { connected: false, status: 'not_configured', reason: 'not_configured' }
   }
   try {
-    const useNativeGeminiListing = config.protocol === 'gemini'
-    const endpoint = useNativeGeminiListing
-      ? `${rootWithoutApiVersion(config.baseUrl)}/v1beta/models`
-      : `${rootWithoutApiVersion(config.baseUrl)}/v1/models`
+    const { endpoint, useNativeGeminiListing } = imageModelCatalogEndpoint(config)
     const response = await fetch(endpoint, {
       signal: AbortSignal.timeout(8000),
       headers: useNativeGeminiListing
@@ -463,14 +521,12 @@ async function checkImageConnection(config: ImageConfig): Promise<ImageConnectio
       }))
       return { connected: false, status, reason, httpStatus: response.status }
     }
-    const payload = await response.json()
-    const modelIds = Array.isArray(payload.data)
-      ? payload.data.map((item: Record<string, unknown>) => String(item.id || '')).filter(Boolean)
-      : Array.isArray(payload.models)
-        ? payload.models.map((item: Record<string, unknown>) => String(item.name || '').replace(/^models\//, '')).filter(Boolean)
-        : []
+    const modelIds = imageModelIds(await response.json(), useNativeGeminiListing)
+    const autoAdopted = autoAdoptImageModel(config, modelIds)
     const connected = modelIds.includes(config.model)
-    const reason = connected ? 'ok' : modelIds.length === 0 ? 'model_list_empty' : 'model_missing'
+    let reason = 'model_missing'
+    if (connected) reason = autoAdopted ? 'model_auto_adopted' : 'ok'
+    else if (modelIds.length === 0) reason = 'model_list_empty'
     const status = connected ? 'connected' : 'warning'
     const availableModels = connected ? undefined : imageModelSuggestions(modelIds)
     console.info(JSON.stringify({
@@ -1458,7 +1514,7 @@ async function pollImageTask(body: Record<string, unknown>, user: { id: string }
 async function generateImageWithSelectedProvider(body: Record<string, unknown>, user: { id: string }) {
   const feature = body.feature === 'beautify' ? 'beautify' : 'render'
   const slot = normalizeImageSlot(body.imageSlot)
-  const config = imageConfig(slot)
+  const config = await refreshImage2Model(imageConfig(slot))
   if (!isReady(config)) throw new Error(`${config.label} 尚未完成服务端配置。`)
   const rawAttachment = ((Array.isArray(body.attachments) ? body.attachments : []) as Attachment[])[0]
   if (!rawAttachment?.data) throw new Error(`${feature === 'beautify' ? 'AI 图纸美化' : 'AI 渲染'}需要先上传一张${feature === 'beautify' ? '原始图纸' : '白模或原始效果图'}。`)

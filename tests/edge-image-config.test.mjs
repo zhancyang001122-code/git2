@@ -16,7 +16,7 @@ test('第一路默认模型与新供应商模型一致，且成图按文件内�
 
 test('第二路 NewAPI 使用独立密钥、真实模型和 Gemini 原生图生图协议', () => {
   assert.match(source, /env\('git2图gemini'\)/)
-  assert.match(source, /model: 'gemini-3-pro-image-preview'/)
+  assert.match(source, /model: 'gemini-nano-banana-3'/)
   assert.match(source, /responseMode: 'url',[\s\S]*?size: '4K'/)
   assert.match(source, /protocol: 'gemini'/)
   assert.match(source, /baseUrl: 'https:\/\/img\.yunfei\.best'/)
