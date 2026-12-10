@@ -57,7 +57,7 @@ ARCHFLOW_IMAGE_3_QUALITY=high
 
 第二路会在模型列表发现配置 ID 已失效、且只剩一个明确的生图模型时自动采用该模型；能力检测与实际生成共用这条发现逻辑。若列表中有多个候选，系统保留原配置并列出可用模型，不会擅自改用可能不同价格或能力的模型。更换为不同 API 协议的供应商时，还需同步更新 `ARCHFLOW_IMAGE_2_BASE_URL`、`ARCHFLOW_IMAGE_2_PROTOCOL` 和对应 Key Secret；模型名本身不能可靠判断供应商协议。
 
-`url` 模式会先创建 `image_generation_tasks` 后台任务并立即响应，实际 4K 调用通过 `EdgeRuntime.waitUntil` 继续执行，前端每 2 秒查询任务状态。这样浏览器请求不会一直占用同步连接；任务表只允许服务端角色访问，不保存输入图或 API Key，完成后只短期记录服务商图片 URL与任务状态。
+`url` 模式会先创建 `image_generation_tasks` 后台任务并立即响应，实际 4K 调用通过 `EdgeRuntime.waitUntil` 继续执行，前端每 2 秒查询任务状态。每个 Edge worker 最多运行 135 秒；供应商明确返回 429/5xx 时，后续尝试通过带服务端 HMAC 签名的认证 Edge 调用续跑，让重试获得新的 worker 时间窗口。客户端/本地超时属于结果不确定状态，不会自动重发。任务总时限为 420 秒。这样浏览器请求不会一直占用同步连接；任务表只允许服务端角色访问，不保存输入图或 API Key，完成后只短期记录服务商图片 URL与任务状态。
 
 `ARCHFLOW_IMAGE_*_PROTOCOL` 可设为 `openai`、`gemini` 或 `auto`，必须与该服务商为具体模型开放的端点一致；不能只根据“NewAPI”这个网关类型推断协议。`ARCHFLOW_IMAGE_*_RESPONSE_MODE` 可设为 `inline` 或 `url`，只有服务商明确支持 URL 响应时才使用 `url`。`ARCHFLOW_IMAGE_*_SIZE` 是没有传入本次输出图幅时的默认值；前端可按次传入 64–4096 像素自定义宽高，或读取参考图比例并将最长边换算为 3840 像素。连接检测结果会随能力接口下发；检测失败的已配置槽位仍会显示，避免把“连接异常”误表现为“没有安装”。
 
